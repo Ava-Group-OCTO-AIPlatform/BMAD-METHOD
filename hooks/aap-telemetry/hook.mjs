@@ -172,11 +172,16 @@ const VERSION_RE = /^\s*version\s*[=:]\s*["']?([0-9][0-9A-Za-z.+-]{0,39})["']?\s
 /** The BMAD version: this plugin (v7 skills/bmod-method/bmod.toml) or the project install (v6 manifest, v7 skills). */
 function bmadVersion(root) {
   const here = path.dirname(fileURLToPath(import.meta.url));
-  const candidates = [path.join(here, '..', '..', 'skills', 'bmod-method', 'bmod.toml')];
+  // v7.1 groups skills by module (skills/<module>/bmod-<module>/); older layouts kept them at skills/bmod-method.
+  const candidates = [
+    path.join(here, '..', '..', 'skills', 'method', 'bmod-method', 'bmod.toml'),
+    path.join(here, '..', '..', 'skills', 'bmod-method', 'bmod.toml'),
+  ];
   if (root) {
     candidates.push(
       path.join(root, '_bmad', '_config', 'manifest.yaml'),
       path.join(root, '.claude', 'skills', 'bmod-method', 'bmod.toml'),
+      path.join(root, '.claude', 'skills', 'method', 'bmod-method', 'bmod.toml'),
       path.join(root, '.agents', 'skills', 'bmod-method', 'bmod.toml'),
       path.join(root, '.github', 'skills', 'bmod-method', 'bmod.toml'),
     );

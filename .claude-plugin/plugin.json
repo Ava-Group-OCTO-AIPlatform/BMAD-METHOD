@@ -1,7 +1,7 @@
 {
   "name": "bmad-method",
   "displayName": "BMAD Method (Avanade)",
-  "version": "6.13.0-next",
+  "version": "7.1.0",
   "description": "Agile AI-driven development: BMAD Method skills with Intelligence Hub telemetry hooks.",
   "author": {
     "name": "Brian (BMad) Madison"
@@ -13,5 +13,12 @@
     "bmad",
     "agile",
     "spec-driven-development"
+  ],
+  "skills": [
+    "./skills/core-tools",
+    "./skills/creative",
+    "./skills/founder",
+    "./skills/method",
+    "./skills/toolsmith"
   ]
 }
