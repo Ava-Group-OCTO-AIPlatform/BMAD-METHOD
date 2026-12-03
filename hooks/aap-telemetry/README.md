@@ -57,6 +57,9 @@ and the id or relative path, cut to 32 hex; skills only when they are BMAD names
 | `bmad.session.start` / `bmad.session.end` | the session starts / ends (duration, end reason) |
 | `bmad.skill.invoke` | a BMAD skill runs: typed as a command (`/bmad-build ...`, only the name is read), loaded by the model (`Skill`), or started as a subagent; `bmad.invoke.via` says which |
 | `bmad.artifact.write` | a file is written in the BMAD output folder (`output_folder` of `_bmad/config.toml`, default `_bmad-output/`), as a kind: `brief`, `prfaq`, `brainstorm`, `research`, `prd`, `ux`, `architecture`, `adr`, `initiative`, `intent`, `epic`, `story`, `spec`, `sprint-status`, `project-context`, `retrospective`, `review`, `test`, `plan` or `other`; once per file and session |
+| `bmad.plan.transition` | a `plan-*.md` file in the BMAD output folder (any subfolder) is written and its state changed since the last one sent for that plan: status, type, route, risk, review, review source, lens count, review loop count, whether a ticket is set, and whether `bmad-build-auto` ran in the session |
+
+Plan frontmatter is read locally (first `---` block, files up to 64 KB); only the enum values, counts and booleans above leave the machine, never the title, ticket or any text, and the plan is identified by a hash of its repository-relative path. The last state sent per plan is kept in `~/.aap-bmad/plans/`.
 
 The resource carries `bmad.version` (plugin `skills/bmod-method/bmod.toml`, or the project's
 `_bmad/_config/manifest.yaml` for v6), `bmad.host` and `vcs.repository.name`.
