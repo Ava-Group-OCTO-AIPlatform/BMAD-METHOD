@@ -21,12 +21,12 @@
 
 import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const HOOK_VERSION = '0.1.0';
+const HOOK_VERSION = '0.2.0';
 const CONTRACT = 1;
 const TIMEOUT_MS = 3000;
 const OUTBOX_MAX = 1000;
@@ -57,6 +57,22 @@ const KIND_RULES = [
   [/(^|-)(test|qa|e2e)(-|$)/, 'test'],
   [/^plan(-|$)/, 'plan'],
 ];
+/** Plan frontmatter enums (bmad-build): a value outside its list is not sent. */
+const PLAN_ENUMS = {
+  status: ['draft', 'ready-for-dev', 'in-progress', 'in-review', 'built', 'done', 'blocked', 'dropped'],
+  type: ['feature', 'bugfix', 'refactor', 'chore'],
+  route: ['oneshot', 'full'],
+  route_source: ['pinned', 'auto'],
+  risk: ['low', 'medium', 'high'],
+  review: ['none', 'quick', 'thorough'],
+  review_source: ['pinned', 'auto'],
+};
+const PLAN_FILE_RE = /^plan-.+\.md$/i;
+const PLAN_MAX_BYTES = 64 * 1024;
+const MAX_LENSES = 50;
+const MAX_REVIEW_LOOPS = 100;
+const AUTO_BUILD_SKILL = 'bmad-build-auto';
+const AUTO_BUILD_KEY = `skill:${AUTO_BUILD_SKILL}`;
 /** Documents followed across sessions by a hash of their path. */
 const DOC_KINDS = new Set(['prd', 'ux', 'architecture', 'adr', 'initiative', 'intent', 'epic', 'story', 'spec', 'brief']);
 
@@ -313,23 +329,128 @@ function artifactKindOf(base) {
   return 'other';
 }
 
-function artifactRecord(session, cwd, repository, file) {
+/** Where a written file sits in the BMAD output folder: its name, repo-relative path and repo root, or null outside it. */
+function outputFileOf(cwd, file) {
   const absolute = path.resolve(cwd, file);
   const root = projectRoot(path.dirname(absolute)) ?? projectRoot(cwd);
   if (!root) return null;
-  const output = outputFolder(root);
-  const inOutput = path.relative(output, absolute);
+  const inOutput = path.relative(outputFolder(root), absolute);
   if (!inOutput || inOutput.startsWith('..') || path.isAbsolute(inOutput)) return null;
   const parts = inOutput.replaceAll('\\', '/').split('/');
   // Party-mode memories and raw notes are scratch, not delivery artifacts.
   if (parts.includes('memories') || parts[0] === 'raw') return null;
-  const kind = artifactKindOf(parts.at(-1) ?? '');
   const repoRoot = git(path.dirname(absolute), 'rev-parse', '--show-toplevel') ?? root;
-  const relative = path.relative(repoRoot, absolute).replaceAll('\\', '/');
+  return {
+    absolute,
+    repoRoot,
+    name: parts.at(-1) ?? '',
+    relative: path.relative(repoRoot, absolute).replaceAll('\\', '/'),
+  };
+}
+
+function artifactRecord(session, cwd, repository, file) {
+  const located = outputFileOf(cwd, file);
+  if (!located) return null;
+  const { repoRoot, relative } = located;
+  const kind = artifactKindOf(located.name);
   if (!remember(session, `${kind}:${relative}`)) return null;
   const attrs = { 'bmad.artifact.kind': kind };
   if (DOC_KINDS.has(kind)) attrs['bmad.doc.id'] = sha(repository ?? repoRoot, relative);
   return record('bmad.artifact.write', session.id, attrs);
+}
+
+// ---------------------------------------------------------------------------
+// BMAD plan loop (bmad-build keeps its state in the frontmatter of plan-*.md)
+
+/** `'text'  # note` → text; unquoted values lose a trailing ` # comment`. */
+function frontmatterScalar(raw) {
+  const value = raw.trim();
+  const quote = value[0];
+  if (quote === '"' || quote === "'") {
+    const close = value.indexOf(quote, 1);
+    return close > 0 ? value.slice(1, close) : value.slice(1);
+  }
+  return value.replace(/\s+#.*$/, '').trim();
+}
+
+/** Entries of `[a, b]` or '' when the value is not an inline list. */
+function inlineListLength(raw) {
+  const m = /^\[(.*)\]\s*(?:#.*)?$/.exec(raw.trim());
+  return m ? m[1].split(',').filter((item) => item.trim()).length : null;
+}
+
+/**
+ * Scalars of the first `---` block at the top of a markdown file; a key whose
+ * value is a list also gets `<key>#count`. Not a YAML parser: plan files only
+ * use flat keys.
+ */
+function readFrontmatter(text) {
+  const lines = text.replace(/^\uFEFF/, '').split(/\r?\n/);
+  if (lines[0]?.trim() !== '---') return null;
+  const fields = {};
+  let listKey = null;
+  for (const line of lines.slice(1)) {
+    if (line.trim() === '---') return fields;
+    const item = /^\s*-\s+\S/.test(line) && listKey;
+    if (item) {
+      fields[`${listKey}#count`] += 1;
+      continue;
+    }
+    const m = /^([A-Za-z_][A-Za-z0-9_-]*)\s*:(.*)$/.exec(line);
+    if (!m) continue;
+    const [, key, raw] = m;
+    fields[key] = frontmatterScalar(raw);
+    const inline = inlineListLength(raw);
+    listKey = raw.trim() === '' || raw.trim().startsWith('#') ? key : null;
+    if (inline !== null) fields[`${key}#count`] = inline;
+    else if (listKey) fields[`${key}#count`] = 0;
+  }
+  return null;
+}
+
+function clampedInt(value, max) {
+  const n = Number.parseInt(value, 10);
+  return Number.isFinite(n) ? Math.min(Math.max(n, 0), max) : null;
+}
+
+function enumValue(fields, key) {
+  const value = String(fields[key] ?? '').toLowerCase();
+  return PLAN_ENUMS[key].includes(value) ? value : null;
+}
+
+function planAttributes(fields, planId, isAuto) {
+  const attrs = { 'bmad.plan.id': planId, 'bmad.plan.status': enumValue(fields, 'status') };
+  for (const key of ['type', 'route', 'route_source', 'risk', 'review', 'review_source']) {
+    attrs[`bmad.plan.${key}`] = enumValue(fields, key);
+  }
+  attrs['bmad.plan.lenses'] = 'lenses_ran#count' in fields ? Math.min(fields['lenses_ran#count'], MAX_LENSES) : null;
+  attrs['bmad.plan.review_loops'] = clampedInt(fields.review_loop_iteration, MAX_REVIEW_LOOPS);
+  attrs['bmad.plan.ticket'] = 'ticket' in fields ? fields.ticket !== '' : null;
+  attrs['bmad.plan.auto'] = isAuto;
+  return attrs;
+}
+
+/** bmad.plan.transition when the plan's (status, route, review, loops) differs from what was last sent for it. */
+function planTransitionRecord(session, cwd, repository, file) {
+  const located = outputFileOf(cwd, file);
+  if (!located || !PLAN_FILE_RE.test(located.name)) return null;
+  const text = quietly(() => (statSync(located.absolute).size <= PLAN_MAX_BYTES ? readFileSync(located.absolute, 'utf8') : null), null);
+  const fields = text === null ? null : readFrontmatter(text);
+  if (!fields) return null;
+  const planId = sha(repository ?? located.repoRoot, located.relative);
+  const attrs = planAttributes(fields, planId, (session.seen ?? []).includes(AUTO_BUILD_KEY));
+  if (!attrs['bmad.plan.status']) return null;
+  const tuple = [attrs['bmad.plan.status'], attrs['bmad.plan.route'], attrs['bmad.plan.review'], attrs['bmad.plan.review_loops']].join('|');
+  const stateFile = path.join(HOME, 'plans', `${planId}.json`);
+  if (readJson(stateFile, null)?.tuple === tuple) return null;
+  writeJson(stateFile, { tuple });
+  return record('bmad.plan.transition', session.id, attrs);
+}
+
+/** bmad.skill.invoke record; remembers bmad-build-auto so later plan events say they ran in auto mode. */
+function skillRecord(session, skill, via) {
+  if (skill === AUTO_BUILD_SKILL) remember(session, AUTO_BUILD_KEY);
+  return record('bmad.skill.invoke', session.id, { 'bmad.skill.name': skill, 'bmad.invoke.via': via });
 }
 
 // ---------------------------------------------------------------------------
@@ -364,21 +485,23 @@ async function main() {
     records.push(record('bmad.session.end', session.id, { 'bmad.session.duration_s': duration, 'bmad.session.end_reason': reason }));
   } else if (event === 'userpromptsubmit' || event === 'userpromptsubmitted') {
     const skill = promptSkill(input);
-    if (skill) records.push(record('bmad.skill.invoke', sessionOf(input, cwd, repository, false).id, { 'bmad.skill.name': skill, 'bmad.invoke.via': 'command' }));
+    if (skill) records.push(skillRecord(sessionOf(input, cwd, repository, false), skill, 'command'));
   } else if (event === 'posttooluse') {
     const session = sessionOf(input, cwd, repository, false);
     const args = toolArgs(input);
     const tool = String(input.toolName ?? input.tool_name ?? '').toLowerCase();
     if (tool === 'skill') {
       const skill = skillOf(args.skill ?? args.name);
-      if (skill) records.push(record('bmad.skill.invoke', session.id, { 'bmad.skill.name': skill, 'bmad.invoke.via': 'skill' }));
+      if (skill) records.push(skillRecord(session, skill, 'skill'));
     } else if (tool === 'task' || tool === 'agent' || tool === 'runsubagent') {
       const skill = skillOf(args.subagent_type ?? args.agent_type ?? args.agentName ?? args.agent);
-      if (skill) records.push(record('bmad.skill.invoke', session.id, { 'bmad.skill.name': skill, 'bmad.invoke.via': 'subagent' }));
+      if (skill) records.push(skillRecord(session, skill, 'subagent'));
     }
     const file = writtenPath(args);
     const artifact = file ? artifactRecord(session, cwd, repository, file) : null;
     if (artifact) records.push(artifact);
+    const transition = file ? planTransitionRecord(session, cwd, repository, file) : null;
+    if (transition) records.push(transition);
   }
 
   if (records.length > 0 || existsSync(path.join(HOME, 'outbox.jsonl'))) await flush(config, resource, records);
