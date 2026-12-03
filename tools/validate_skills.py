@@ -5,7 +5,7 @@
 # ///
 """Deterministic Skill Validator
 
-Validates 12 deterministic rules across skill directories.
+Validates 13 deterministic rules across skill directories.
 Acts as a fast first-pass complement to the inference-based skill validator.
 
 What it checks:
@@ -19,8 +19,10 @@ What it checks:
 - SKILL-08: SKILL.md frontmatter parses as a YAML mapping with string name and description
 - PATH-02: no installed_path variable
 - PATH-06: script calls use {skill-root}, not a bare scripts/ path
+- PATH-07: {project-root} and {skill-root} arguments in uv run calls are double-quoted
 - SEQ-02: no time estimates
 - TPL-01: template files must not contain render-time {{ config.* }} / {{ workflow.* }} / {{ agent.* }} expressions
+- CATALOG-01: bundled modules under skills/ match skills/core-tools/bmad/assets/modules.toml
 
 Usage:
   uv run --python 3.11 tools/validate_skills.py                    # All skills, human-readable
@@ -38,12 +40,12 @@ import re
 import sys
 import tomllib
 
-import yaml
-
 sys.dont_write_bytecode = True
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC_DIR = os.path.join(PROJECT_ROOT, "skills")
+sys.path.insert(0, os.path.join(SRC_DIR, "core-tools", "bmad", "scripts"))
+import frontmatter  # noqa: E402
 
 # JS RegExp#toString() forms — Python's re.Pattern repr is not load-bearing for messages.
 NAME_REGEX_DISPLAY = r"/^(?:bmad|bmad-[a-z0-9]+(?:-[a-z0-9]+)*)$/"
@@ -63,11 +65,19 @@ TEMPLATE_FILENAME_REGEX = re.compile(r"template", re.I)
 COMPILE_TIME_SUB_REGEX = re.compile(r"\{\{-?\s*(?:(?:config|workflow|agent)\.|initiative_folder\b)[^}]*\}\}")
 INSTALLED_PATH_RE = re.compile(r"installed_path", re.I)
 BARE_SCRIPT_RE = re.compile(r"\buv\s+run\b[^`]*?\s(?:\./)?scripts/")
+UV_RUN_RE = re.compile(r"\buv\s+run\b")
+ROOT_ANCHOR_RE = re.compile(r"\{(?:project-root|skill-root)\}")
+CODE_FENCE_RE = re.compile(
+    r"^[ \t]*(?P<fence>(?P<fence_char>`|~)(?P=fence_char){2,})(?P<info>[^\r\n]*)\r?\n(?P<body>.*?)^[ \t]*(?P=fence)(?P=fence_char)*[ \t]*(?:\r?\n|\Z)",
+    re.MULTILINE | re.DOTALL,
+)
+INLINE_CODE_RE = re.compile(r"`([^`\r\n]+)`")
+SHELL_FENCE_LANGS = {"", "bash", "sh", "zsh", "shell", "console", "pwsh", "powershell", "cmd"}
 USE_WHEN_RE = re.compile(r"use\s+when\b", re.I)
 USE_IF_RE = re.compile(r"use\s+if\b", re.I)
 DEPRECATED_RE = re.compile(r"^\s*deprecated\b", re.I)
 
-SKIP_DIRS = {"node_modules", ".git"}
+SKIP_DIRS = {"node_modules", ".git", ".eval-results"}
 SCAN_EXTENSIONS = {".md", ".yaml", ".yml"}
 
 SEVERITY_ORDER = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}
@@ -115,102 +125,42 @@ def _finding(
 # --- Frontmatter Parsing ---
 
 
-def _frontmatter_block(content: str) -> str | None:
-    trimmed = content.lstrip()
-    if not trimmed.startswith("---"):
-        return None
-
-    end_index = trimmed.find(f"{os.linesep}---{os.linesep}", 3)
-    if end_index == -1:
-        if trimmed.endswith(f"{os.linesep}---"):
-            end_index = len(trimmed) - len(os.linesep) - 3
-        else:
-            return None
-
-    return trimmed[3:end_index].strip()
-
-
-def _strip_quotes(value: str) -> str:
-    if (value.startswith("'") and value.endswith("'")) or (value.startswith('"') and value.endswith('"')):
-        return value[1:-1]
-    return value
-
-
-def parse_frontmatter(content: str) -> dict[str, str] | None:
-    fm_block = _frontmatter_block(content)
-    if fm_block is None:
-        return None
-    if fm_block == "":
-        return {}
-
-    result: dict[str, str] = {}
-    for line in fm_block.split(os.linesep):
-        colon_index = line.find(":")
-        if colon_index == -1:
-            continue
-        # Skip indented lines (nested YAML values)
-        if line[:1] in (" ", "\t"):
-            continue
-        key = line[:colon_index].strip()
-        value = line[colon_index + 1 :].strip()
-        result[key] = _strip_quotes(value)
-    return result
-
-
-def parse_frontmatter_multiline(content: str) -> dict[str, str] | None:
-    fm_block = _frontmatter_block(content)
-    if fm_block is None:
-        return None
-    if fm_block == "":
-        return {}
-
-    result: dict[str, str] = {}
-    current_key: str | None = None
-    current_value = ""
-
-    for line in fm_block.split(os.linesep):
-        colon_index = line.find(":")
-        # New key: column 0 (no leading whitespace) and colon not at index 0
-        if colon_index > 0 and line[:1] not in (" ", "\t"):
-            if current_key is not None:
-                result[current_key] = _strip_quotes(current_value.strip())
-            current_key = line[:colon_index].strip()
-            current_value = line[colon_index + 1 :]
-        elif current_key is not None:
-            if line.lstrip().startswith("#"):
-                continue
-            current_value += "\n" + line
-
-    if current_key is not None:
-        result[current_key] = _strip_quotes(current_value.strip())
-    return result
-
-
-def frontmatter_yaml_error(content: str) -> tuple[str, int | None] | None:
-    """Parse the frontmatter as YAML, as the skills CLI and agents do. Return (detail, line) or None.
-
-    A file with no frontmatter block is left to SKILL-02 and SKILL-03."""
-    fm_block = _frontmatter_block(content)
-    if fm_block is None:
-        return None
+def frontmatter_fields(content: str) -> dict:
+    """The frontmatter's fields as text, or {} when there are none or they are not YAML."""
     try:
-        data = yaml.safe_load(fm_block)
-    except yaml.YAMLError as error:
-        mark = getattr(error, "problem_mark", None)
-        # _frontmatter_block strips the text around the block, so count the file lines before it.
-        first_line = content[: content.find(fm_block)].count("\n") + 1 if fm_block else 1
-        line = first_line + mark.line if mark is not None else None
-        problem = getattr(error, "problem", None) or str(error).splitlines()[0]
-        return f"Frontmatter is not valid YAML: {problem}.", line
-    except ValueError as error:  # PyYAML builds dates and times, e.g. an unquoted 2026-02-30
-        return f"Frontmatter is not valid YAML: {error}.", None
-    if not isinstance(data, dict):
-        return f"Frontmatter must be a YAML mapping, got {type(data).__name__}.", None
+        return frontmatter.load(frontmatter.split(content)[0])
+    except ValueError:
+        return {}
+
+
+def skill_frontmatter(content: str) -> tuple[dict | None, tuple[str, int | None] | None]:
+    """Read SKILL.md frontmatter as the skills CLI and agents do. Return (fields, (detail, line) or None).
+
+    Fields are typed, an absent value as ""; they are {} with no frontmatter block, which is left to SKILL-02
+    and SKILL-03, and None when the block is not a YAML mapping."""
+    try:
+        block = frontmatter.split(content)[0]
+    except ValueError:
+        return {}, None
+    try:
+        fields = frontmatter.load(block, typed=True)
+    except ValueError as error:
+        cause = error.__cause__
+        if cause is None:
+            return None, ("Frontmatter must be a YAML mapping.", None)
+        mark = getattr(cause, "problem_mark", None)
+        line = mark.line + 2 if mark is not None else None  # the block starts on the line after `---`
+        problem = getattr(cause, "problem", None) or str(cause).splitlines()[0]
+        return None, (f"Frontmatter is not valid YAML: {problem}.", line)
+    fields = {key: "" if value is None else value for key, value in fields.items()}
+    for key in ("name", "description"):  # a block scalar's final newline is not part of it
+        if isinstance(fields.get(key), str):
+            fields[key] = fields[key].rstrip("\n")
     for key in ("name", "description"):
-        value = data.get(key)
-        if value is not None and not isinstance(value, str):
-            return f"Frontmatter `{key}` must be a string, got {type(value).__name__}.", None
-    return None
+        value = fields.get(key, "")
+        if not isinstance(value, str):
+            return fields, (f"Frontmatter `{key}` must be a string, got {type(value).__name__}.", None)
+    return fields, None
 
 
 # --- Safe File Reading ---
@@ -218,7 +168,7 @@ def frontmatter_yaml_error(content: str) -> tuple[str, int | None] | None:
 
 def safe_read_file(file_path: str, findings: list[dict], rel_file: str | None) -> str | None:
     try:
-        with open(file_path, encoding="utf-8", errors="replace", newline="") as f:
+        with open(file_path, encoding="utf-8-sig", errors="replace", newline="") as f:
             return f.read()
     except OSError as error:
         findings.append(
@@ -238,11 +188,140 @@ def safe_read_file(file_path: str, findings: list[dict], rel_file: str | None) -
 
 
 def _blank(match: re.Match[str]) -> str:
-    return re.sub(r"[^\r\n]", "", match.group(0))
+    return re.sub(r"[^\r\n]", " ", match.group(0))
 
 
 def strip_code_blocks(content: str) -> str:
     return re.sub(r"```.*?```", _blank, content, flags=re.DOTALL)
+
+
+def _is_double_quoted(text: str) -> bool:
+    if len(text) < 2 or not (text.startswith('"') and text.endswith('"')):
+        return False
+    i = 1
+    end = len(text) - 1
+    while i < end:
+        if text[i] == "\\" and i + 1 < end:
+            i += 2
+            continue
+        if text[i] == '"':
+            return False
+        i += 1
+    return True
+
+
+def _is_quoted_root_arg(token: str) -> bool:
+    if _is_double_quoted(token):
+        return True
+    if "=" in token:
+        key, val = token.split("=", 1)
+        if not ROOT_ANCHOR_RE.search(key) and _is_double_quoted(val):
+            return True
+    return False
+
+
+def _unquoted_root_tokens(cmd: str) -> list[tuple[int, str]]:
+    """Return (offset, token) for each {project-root}/{skill-root} token in a uv run command not double-quoted."""
+    bad: list[tuple[int, str]] = []
+    n = len(cmd)
+    i = 0
+    while i < n:
+        ch = cmd[i]
+        if ch in " \t\r\n|;&()[]<>":
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n and cmd[i + 1] in "\r\n":
+            i += 2
+            if i < n and cmd[i - 1] == "\r" and cmd[i] == "\n":
+                i += 1
+            continue
+        if ch == "#":
+            while i < n and cmd[i] != "\n":
+                i += 1
+            continue
+        start = i
+        in_double = False
+        in_single = False
+        while i < n:
+            c = cmd[i]
+            if in_double:
+                if c == "\\" and i + 1 < n:
+                    i += 2
+                elif c == '"':
+                    in_double = False
+                    i += 1
+                else:
+                    i += 1
+            elif in_single:
+                if c == "'":
+                    in_single = False
+                i += 1
+            else:
+                if c == '"':
+                    in_double = True
+                    i += 1
+                elif c == "'":
+                    in_single = True
+                    i += 1
+                elif c == "\\" and i + 1 < n:
+                    if cmd[i + 1] in "\r\n":
+                        break
+                    i += 2
+                elif c in " \t\r\n|;&()[]<>":
+                    break
+                else:
+                    i += 1
+        tok = cmd[start:i]
+        if ROOT_ANCHOR_RE.search(tok) and not _is_quoted_root_arg(tok):
+            bad.append((start, tok))
+    return bad
+
+
+def find_unquoted_root_in_uv_run(content: str) -> list[tuple[int, str]]:
+    """Return (1-based line, token) for unquoted {project-root}/{skill-root} arguments in uv run commands."""
+    hits: list[tuple[int, str]] = []
+
+    def check_span(span: str, base_offset: int) -> None:
+        if not UV_RUN_RE.search(span) or not ROOT_ANCHOR_RE.search(span):
+            return
+        for local_offset, tok in _unquoted_root_tokens(span):
+            line = content.count("\n", 0, base_offset + local_offset) + 1
+            hits.append((line, tok))
+
+    def scan_non_fenced(segment: str, base_offset: int) -> None:
+        for im in INLINE_CODE_RE.finditer(segment):
+            check_span(im.group(1), base_offset + im.start(1))
+        blanked = INLINE_CODE_RE.sub(_blank, segment)
+        pos = 0
+        for line in blanked.splitlines(keepends=True):
+            if UV_RUN_RE.search(line):
+                check_span(line, base_offset + pos)
+            pos += len(line)
+
+    pos = 0
+    for fm in CODE_FENCE_RE.finditer(content):
+        scan_non_fenced(content[pos : fm.start()], pos)
+        info_tokens = fm.group("info").strip().split()
+        lang = info_tokens[0].lower() if info_tokens else ""
+        if lang in SHELL_FENCE_LANGS:
+            body = fm.group("body")
+            body_offset = fm.start("body")
+            lines = body.splitlines(keepends=True)
+            idx = 0
+            line_pos = 0
+            while idx < len(lines):
+                group_start = line_pos
+                parts = [lines[idx]]
+                line_pos += len(lines[idx])
+                while parts[-1].rstrip("\r\n").endswith("\\") and idx + 1 < len(lines):
+                    idx += 1
+                    parts.append(lines[idx])
+                    line_pos += len(lines[idx])
+                check_span("".join(parts), body_offset + group_start)
+                idx += 1
+        pos = fm.end()
+    scan_non_fenced(content[pos:], pos)
+    return hits
 
 
 # --- Skill Discovery ---
@@ -344,8 +423,7 @@ def validate_skill(skill_dir: str) -> list[dict]:
     skill_content = safe_read_file(skill_md_path, findings, "SKILL.md")
     if skill_content is None:
         return findings
-    skill_fm = parse_frontmatter_multiline(skill_content)
-    yaml_error = frontmatter_yaml_error(skill_content)
+    skill_fm, yaml_error = skill_frontmatter(skill_content)
     if yaml_error is not None:
         detail, line = yaml_error
         findings.append(
@@ -360,7 +438,7 @@ def validate_skill(skill_dir: str) -> list[dict]:
             )
         )
 
-    if not skill_fm or "name" not in skill_fm:
+    if skill_fm is not None and "name" not in skill_fm:
         findings.append(
             _finding(
                 "SKILL-02",
@@ -371,7 +449,7 @@ def validate_skill(skill_dir: str) -> list[dict]:
                 "Add `name: <skill-name>` to the frontmatter.",
             )
         )
-    elif skill_fm["name"] == "":
+    elif skill_fm and skill_fm["name"] == "":
         findings.append(
             _finding(
                 "SKILL-02",
@@ -383,7 +461,7 @@ def validate_skill(skill_dir: str) -> list[dict]:
             )
         )
 
-    if not skill_fm or "description" not in skill_fm:
+    if skill_fm is not None and "description" not in skill_fm:
         findings.append(
             _finding(
                 "SKILL-03",
@@ -394,7 +472,7 @@ def validate_skill(skill_dir: str) -> list[dict]:
                 "Add `description: <what it does and when to use it>` to the frontmatter.",
             )
         )
-    elif skill_fm["description"] == "":
+    elif skill_fm and skill_fm["description"] == "":
         findings.append(
             _finding(
                 "SKILL-03",
@@ -406,10 +484,14 @@ def validate_skill(skill_dir: str) -> list[dict]:
             )
         )
 
-    name = skill_fm.get("name") if skill_fm else None
-    description = skill_fm.get("description") if skill_fm else None
+    name = (skill_fm or {}).get("name")
+    name = name if isinstance(name, str) else None
+    description = (skill_fm or {}).get("description")
+    description = description if isinstance(description, str) else None
 
-    is_deprecated = isinstance(description, str) and bool(DEPRECATED_RE.search(description))
+    dmi = (skill_fm or {}).get("disable-model-invocation")
+    is_manual = dmi is True or dmi == "true"
+    is_deprecated = bool(description and DEPRECATED_RE.search(description))
     is_record = is_module_record(skill_dir)
     name_regex = RECORD_NAME_REGEX if is_record else NAME_REGEX
     name_display = RECORD_NAME_REGEX_DISPLAY if is_record else NAME_REGEX_DISPLAY
@@ -463,7 +545,12 @@ def validate_skill(skill_dir: str) -> list[dict]:
                         "Replace the description with the fixed text.",
                     )
                 )
-        elif not is_deprecated and not USE_WHEN_RE.search(description) and not USE_IF_RE.search(description):
+        elif (
+            not is_deprecated
+            and not is_manual
+            and not USE_WHEN_RE.search(description)
+            and not USE_IF_RE.search(description)
+        ):
             findings.append(
                 _finding(
                     "SKILL-06",
@@ -475,18 +562,11 @@ def validate_skill(skill_dir: str) -> list[dict]:
                 )
             )
 
-    trimmed = skill_content.lstrip()
-    body_start = -1
-    if trimmed.startswith("---"):
-        end_idx = trimmed.find(f"{os.linesep}---{os.linesep}", 3)
-        if end_idx != -1:
-            body_start = end_idx + len(os.linesep) + 3
-        elif trimmed.endswith(f"{os.linesep}---"):
-            body_start = len(trimmed)
-    else:
-        body_start = 0
-    body = trimmed[body_start:].strip() if body_start >= 0 else ""
-    if body == "":
+    try:
+        body = frontmatter.split(skill_content)[1]
+    except ValueError as error:
+        body = "" if "not terminated" in str(error) else skill_content
+    if body.strip() == "":
         findings.append(
             _finding(
                 "SKILL-07",
@@ -508,8 +588,7 @@ def validate_skill(skill_dir: str) -> list[dict]:
         if content is None:
             continue
 
-        fm = parse_frontmatter(content)
-        if fm and "installed_path" in fm:
+        if "installed_path" in frontmatter_fields(content):
             findings.append(
                 _finding(
                     "PATH-02",
@@ -546,10 +625,23 @@ def validate_skill(skill_dir: str) -> list[dict]:
                         "HIGH",
                         rel_file,
                         "`uv run scripts/...` resolves from the working directory, not the skill.",
-                        "Call the script as `uv run {skill-root}/scripts/...`.",
+                        'Call the script as `uv run "{skill-root}/scripts/..."`.',
                         line=i + 1,
                     )
                 )
+
+        for line_num, tok in find_unquoted_root_in_uv_run(content):
+            findings.append(
+                _finding(
+                    "PATH-07",
+                    "Quote Path Arguments in Shell Commands",
+                    "HIGH",
+                    rel_file,
+                    f"`{tok}` in a `uv run` call is not wrapped in double quotes; paths with spaces will split.",
+                    'Wrap the complete `{project-root}` or `{skill-root}` argument in double quotes, e.g. `"{skill-root}/scripts/..."` or `"{project-root}"`.',
+                    line=line_num,
+                )
+            )
 
     for file_path in all_files:
         ext = os.path.splitext(file_path)[1]
@@ -604,6 +696,228 @@ def validate_skill(skill_dir: str) -> list[dict]:
                         line=i + 1,
                     )
                 )
+
+    return findings
+
+
+CATALOG_REQUIRED_FIELDS = ("code", "name", "summary", "best_for", "source", "record_folder", "docs_url", "tier")
+BUNDLED_SOURCE_PREFIX = "github:bmad-code-org/BMAD-METHOD/skills/"
+
+
+def validate_module_catalog(bmad_skill_dir: str, src_dir: str) -> list[dict]:
+    """Validate `skills/core-tools/bmad/assets/modules.toml` schema and bundled-module parity."""
+    findings: list[dict] = []
+    rel_file = "assets/modules.toml"
+    catalog_path = os.path.join(bmad_skill_dir, "assets", "modules.toml")
+    if not os.path.isfile(catalog_path):
+        findings.append(
+            _finding(
+                "CATALOG-01",
+                "Module Catalog Missing or Invalid",
+                "HIGH",
+                rel_file,
+                "Expected official module catalog at skills/core-tools/bmad/assets/modules.toml.",
+                "Create skills/core-tools/bmad/assets/modules.toml listing all bundled and partner modules.",
+            )
+        )
+        return findings
+
+    try:
+        with open(catalog_path, encoding="utf-8-sig") as fh:
+            data = tomllib.loads(fh.read())
+    except (OSError, UnicodeError, tomllib.TOMLDecodeError) as error:
+        findings.append(
+            _finding(
+                "CATALOG-01",
+                "Module Catalog Missing or Invalid",
+                "HIGH",
+                rel_file,
+                f"Cannot parse modules.toml: {error}",
+                "Fix the TOML syntax in skills/core-tools/bmad/assets/modules.toml.",
+            )
+        )
+        return findings
+
+    raw_modules = data.get("modules")
+    if not isinstance(raw_modules, list) or not raw_modules:
+        findings.append(
+            _finding(
+                "CATALOG-01",
+                "Module Catalog Missing or Invalid",
+                "HIGH",
+                rel_file,
+                "modules.toml must define a non-empty [[modules]] list.",
+                "Add [[modules]] entries to skills/core-tools/bmad/assets/modules.toml.",
+            )
+        )
+        return findings
+
+    catalog_by_code: dict[str, dict] = {}
+    for index, entry in enumerate(raw_modules):
+        if not isinstance(entry, dict):
+            findings.append(
+                _finding(
+                    "CATALOG-01",
+                    "Module Catalog Schema Error",
+                    "HIGH",
+                    rel_file,
+                    f"modules[{index}] must be a TOML table.",
+                    "Define each module entry with [[modules]].",
+                )
+            )
+            continue
+        missing = [
+            field
+            for field in CATALOG_REQUIRED_FIELDS
+            if not isinstance(entry.get(field), str) or not entry[field].strip()
+        ]
+        if missing:
+            findings.append(
+                _finding(
+                    "CATALOG-01",
+                    "Module Catalog Schema Error",
+                    "HIGH",
+                    rel_file,
+                    f"modules[{index}] is missing required non-empty string field(s): {', '.join(missing)}.",
+                    "Populate all required fields on every [[modules]] entry.",
+                )
+            )
+            continue
+        code = entry["code"].strip()
+        if code in catalog_by_code:
+            findings.append(
+                _finding(
+                    "CATALOG-01",
+                    "Duplicate Module Catalog Code",
+                    "HIGH",
+                    rel_file,
+                    f"Module code {code!r} appears more than once in modules.toml.",
+                    "Keep one [[modules]] entry per module code.",
+                )
+            )
+            continue
+        if not entry["source"].strip().startswith("github:"):
+            findings.append(
+                _finding(
+                    "CATALOG-01",
+                    "Invalid Module Catalog Source",
+                    "HIGH",
+                    rel_file,
+                    f"Module {code!r} source {entry['source']!r} must start with 'github:'.",
+                    "Use a canonical github:<owner>/<repo>[/<path>] source.",
+                )
+            )
+        if not entry["docs_url"].strip().startswith("https://"):
+            findings.append(
+                _finding(
+                    "CATALOG-01",
+                    "Invalid Module Catalog Docs URL",
+                    "HIGH",
+                    rel_file,
+                    f"Module {code!r} docs_url {entry['docs_url']!r} must start with 'https://'.",
+                    "Set docs_url to an HTTPS documentation or repository URL.",
+                )
+            )
+        replaces = entry.get("replaces")
+        if replaces is not None and (
+            not isinstance(replaces, list) or not all(isinstance(item, str) and item.strip() for item in replaces)
+        ):
+            findings.append(
+                _finding(
+                    "CATALOG-01",
+                    "Invalid Module Catalog Replaces Field",
+                    "HIGH",
+                    rel_file,
+                    f"Module {code!r} replaces must be a list of non-empty strings.",
+                    'Use an array of replaced module codes such as replaces = ["cis"].',
+                )
+            )
+        catalog_by_code[code] = entry
+
+    bundled: dict[str, list[tuple[str, str, str]]] = {}
+    if os.path.isdir(src_dir):
+        for root_dir, dirs, files in os.walk(src_dir):
+            dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
+            if "bmod.toml" not in files:
+                continue
+            bmod_path = os.path.join(root_dir, "bmod.toml")
+            try:
+                with open(bmod_path, encoding="utf-8-sig") as fh:
+                    bmod_data = tomllib.loads(fh.read())
+            except (OSError, UnicodeError, tomllib.TOMLDecodeError):
+                continue
+            bmod_table = bmod_data.get("bmod")
+            if not isinstance(bmod_table, dict):
+                continue
+            code = bmod_table.get("code")
+            update_source = bmod_table.get("update_source")
+            if isinstance(code, str) and isinstance(update_source, str):
+                rel_bmod = os.path.relpath(bmod_path, src_dir).replace("\\", "/")
+                bundled.setdefault(code, []).append((update_source, os.path.basename(root_dir), rel_bmod))
+
+    for code, records in sorted(bundled.items()):
+        if len(records) > 1:
+            paths = ", ".join(rel_bmod for _src, _folder, rel_bmod in records)
+            findings.append(
+                _finding(
+                    "CATALOG-01",
+                    "Duplicate Bundled Module Code",
+                    "HIGH",
+                    rel_file,
+                    f"Bundled module code {code!r} is declared by multiple bmod.toml files: {paths}.",
+                    "Give each bundled module a unique [bmod].code.",
+                )
+            )
+        entry = catalog_by_code.get(code)
+        if entry is None:
+            for _update_source, record_folder, _rel_bmod in records:
+                findings.append(
+                    _finding(
+                        "CATALOG-01",
+                        "Bundled Module Missing From Catalog",
+                        "HIGH",
+                        rel_file,
+                        f"Bundled module {code!r} ({record_folder}) is missing from modules.toml.",
+                        f"Add a [[modules]] entry for {code!r} in skills/core-tools/bmad/assets/modules.toml.",
+                    )
+                )
+            continue
+        for update_source, record_folder, _rel_bmod in records:
+            if entry["source"].strip() != update_source:
+                findings.append(
+                    _finding(
+                        "CATALOG-01",
+                        "Bundled Module Catalog Source Mismatch",
+                        "HIGH",
+                        rel_file,
+                        f"Module {code!r} source {entry['source']!r} does not match bmod.toml update_source {update_source!r}.",
+                        "Align modules.toml source with the module's bmod.toml update_source.",
+                    )
+                )
+            if entry["record_folder"].strip() != record_folder:
+                findings.append(
+                    _finding(
+                        "CATALOG-01",
+                        "Bundled Module Catalog Record Folder Mismatch",
+                        "HIGH",
+                        rel_file,
+                        f"Module {code!r} record_folder {entry['record_folder']!r} does not match folder {record_folder!r}.",
+                        "Align modules.toml record_folder with the module record directory name.",
+                    )
+                )
+
+    for code, entry in sorted(catalog_by_code.items()):
+        if entry["source"].strip().startswith(BUNDLED_SOURCE_PREFIX) and code not in bundled:
+            findings.append(
+                _finding(
+                    "CATALOG-01",
+                    "Stale Bundled Module Catalog Entry",
+                    "HIGH",
+                    rel_file,
+                    f"Module {code!r} points to {entry['source']!r}, but no matching bundled module exists under skills/.",
+                    "Remove the stale entry or point source to its external repository.",
+                )
+            )
 
     return findings
 
@@ -765,6 +1079,10 @@ def run(
         return 2
 
     results = [{"skillDir": d, "findings": validate_skill(d)} for d in skill_dirs]
+    bmad_skill_dir = os.path.abspath(os.path.join(src_dir, "core-tools", "bmad"))
+    for result in results:
+        if os.path.abspath(result["skillDir"]) == bmad_skill_dir:
+            result["findings"].extend(validate_module_catalog(bmad_skill_dir, src_dir))
 
     if json_output:
         output, has_high_plus = format_json(results, project_root)
@@ -789,6 +1107,6 @@ def main(argv: list[str] | None = None) -> int:
 if __name__ == "__main__":
     if sys.platform == "win32":
         # Piped output on Windows defaults to a legacy code page, not UTF-8.
-        sys.stdout.reconfigure(encoding="utf-8")
-        sys.stderr.reconfigure(encoding="utf-8")
+        sys.stdout.reconfigure(encoding="utf-8", errors=getattr(sys.stdout, "errors", None) or "strict")
+        sys.stderr.reconfigure(encoding="utf-8", errors=getattr(sys.stderr, "errors", None) or "strict")
     sys.exit(main())

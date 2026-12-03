@@ -2,22 +2,23 @@
 title: Module Files
 description: 'The files that make a BMad module: bmod.toml, roster.toml, retired.toml, migration files, and help, with every key and rule.'
 sidebar:
-  order: 2
+  order: 4
 ---
 
-Use this page for the exact keys in a module's files. For what a module is and how to choose a registration, see [Modules and Registration](../toolsmith/modules.md). Smithy writes these files for you, and `validate_manifests.py` checks them.
+Use this page for the exact keys in a module's files. For what a module is and how to choose a registration shape, see [Modules and Registration](../toolsmith/modules.md). Smithy (`bmad-toolsmith`) writes these files for you, and `validate_manifests.py` checks them.
 
 ## Where the Files Live
 
 | File | Multi-skill module | Single-skill module |
 | --- | --- | --- |
 | `bmod.toml` with `[bmod]` | In the `bmod-<code>` record folder | In the skill's folder |
-| `bmod.toml` with `[skill]` | In each member's folder | The same file, with `[skill]` empty |
-| `help/help.md` | In the record folder | In the skill's folder |
-| `SKILL.md` | The record has one that only redirects to `bmad setup <code>` | The skill's own |
+| `bmod.toml` with `[skill]` + `[skill.help]` | In each member's folder | The same file (`[skill]` empty unless declaring `scripts`) |
+| `help/routing.toml` | In the record folder | In the skill's folder |
+| `help/<topic>.md` | Record folder (cross-cutting) or skill folder (skill-specific) | In the skill's folder |
+| `SKILL.md` | The record has a stub redirecting to `bmad setup <code>` | The skill's own |
 | `roster.toml`, `retired.toml`, `migration-<n>.toml` | In the record folder | Beside `bmod.toml` |
 
-`bmad` finds a module by its `[bmod]` table. Validation requires a multi-skill record folder to be named `bmod-<code>`, and a single-skill module's folder keeps the skill's name.
+`bmad` finds a module by its `[bmod]` table. Validation requires a multi-skill record folder to be named `bmod-<code>`, while a single-skill module keeps the skill's name.
 
 ## `bmod.toml`
 
@@ -28,63 +29,86 @@ A file holds a `[bmod]` table, a `[skill]` table, or both.
 | Key | Required | Meaning |
 | --- | --- | --- |
 | `code` | Yes | Configuration namespace and the name in `bmad setup <code>`. Cannot be `_config`, `custom`, `modules`, or `scripts` |
-| `version` | Yes | The module's version, compared with its source to offer updates |
+| `version` | Yes | Valid SemVer (`MAJOR.MINOR.PATCH` with optional prerelease) compared with the source to offer updates. Rejects `-dev` prereleases (cannot be ordered by `setup.py`) and `+build` metadata (ignored during ordering) |
 | `update_source` | Yes | Where updates come from. Starts with `github:`, `https://`, `file:`, or `plugin:` |
 | `skills` | Multi-skill | Every member skill |
-| `required_skills` | No | Skills the module needs, see [Dependencies](#dependencies) |
-| `recommended_skills` | No | Skills that help beside it. Setup reports them and does not insist |
-| `pre_install_message` | For validation | Shown before an update, or before `bmad` installs the record itself |
-| `post_install_message` | For validation | Shown after installing |
+| `required_skills` | No | Skills the module needs; see [Dependencies](#dependencies) |
+| `recommended_skills` | No | Skills that help beside it; setup reports them without insisting |
+| `scripts` | No | Relative paths such as `scripts/foo.py` owned by the module record and installed by setup into `_bmad/<code>/scripts/` |
+| `pre_install_message` | For validation | Shown before an update or before `bmad` installs the record itself (empty string if unused) |
+| `post_install_message` | For validation | Shown after installing (empty string if unused) |
 
-Setup accepts a record without the install messages, but `validate_manifests.py` requires both keys, empty if unused.
+Setup accepts a record without install messages, whereas `validate_manifests.py` requires both keys (empty if unused).
 
-A `github:` source is `github:<owner>/<repo>/<path>`, where `<path>` is the folder holding the skill folders, such as `skills`. With no path, the repository root is the skill. Update checks read `bmod.toml` from the `main` branch.
+A `github:` source is `github:<owner>/<repo>/<path>`, where `<path>` is the folder holding the skill folders (such as `skills` or `skills/founder`). With no path, the repository root is the skill. Update checks read `bmod.toml` from the `main` branch.
 
 ### `[[bmod.config_questions]]`
 
-Each entry is one question for `bmad setup <code>`, asked in file order.
+Each entry is one question for `bmad setup <code>`, asked in file order:
 
 | Key | Required | Meaning |
 | --- | --- | --- |
-| `key` | Yes | Dotted key, read as `modules.<code>.<key>`. Must not be the code or start with `<code>.` |
+| `key` | Yes | Dotted key read as `modules.<code>.<key>`. Must not equal `<code>` or start with `<code>.` |
 | `prompt` | Yes | The question text |
-| `default` | Yes | The default answer, with `{project-root}` kept literal |
-| `scope` | No | `team`, the default, or `user` for a personal answer that is not committed |
+| `default` | Yes | The default answer, keeping `{project-root}` literal |
+| `scope` | No | `team` (default, written to `_bmad/config.toml`) or `user` (personal, written to `_bmad/custom/config.user.toml`) |
 
 No other keys are allowed.
 
+### `[bmod.config_defaults]`
+
+Optional table of silent team defaults written by `bmad setup` under `[modules.<code>]` in `_bmad/config.toml` without prompting the user (and never overwriting existing keys), and read directly as Priority 4 runtime defaults below `_bmad/config.toml` and `_bmad/custom/config*.toml` if a key is not yet in `_bmad/config.toml`. Use `[bmod.config_defaults]` for settings with sensible defaults that users only adjust occasionally, reserving `[[bmod.config_questions]]` for choices every project must confirm at setup.
+
+- Accepts flat keys or nested subtables flattened into dotted keys (for example, `output.format` or `auto_validate`), keeping `{project-root}` literal and expanding `{directory_name}` like `config_questions`.
+- Values must be strings, booleans, or finite numbers (no lists, dates, or empty nested tables).
+- Keys cannot equal `<code>`, start with `<code>.`, or collide with (or prefix-overlap) any `[[bmod.config_questions]]` key.
+
 ### `[[bmod.knowledge]]`
 
-Optional. Lists extra help documents inside the record folder, with `path` and `skills`. `skills` is `"*"`, the default, or a list of skill names.
+Optional. Lists extra help documents inside the record folder with `path` and `skills` (`"*"` by default, or a list of skill names).
 
 ### `[skill]`
 
 | Key | Required | Meaning |
 | --- | --- | --- |
-| `bmod` | In a member file | The record folder, such as `bmod-acme` |
+| `bmod` | In a member file | The record folder name, such as `bmod-acme` |
 | `source` | In a member file | Must equal the record's `update_source` |
 | `required_skills` | No | What this skill alone requires |
 | `recommended_skills` | No | What helps beside this skill |
-| `scripts` | No | Paths written like `scripts/foo.py` that setup installs to `_bmad/<code>/scripts/` |
+| `scripts` | No | Relative paths such as `scripts/foo.py` owned by this skill and installed by setup into `_bmad/<code>/scripts/` (prefer `[bmod]` `scripts` for module-wide shared scripts) |
 
-In a single-skill module, leave `[skill]` empty unless it declares `scripts`, because the record in the same file already names the module's one skill.
+In a single-skill module, leave `[skill]` empty unless declaring `scripts`, because `[bmod]` in the same file already identifies the skill.
+
+### `[skill.help]`
+
+Optional compact Turn-1 help metadata rendered by `knowledge.py --digest`:
+
+| Key | Required | Meaning |
+| --- | --- | --- |
+| `phase` | No | Lifecycle stage such as `analyze`, `plan`, `implement`, `validate`, or `anytime` |
+| `summary` | No | Short 1-line digest summary overriding the first sentence of the `SKILL.md` description |
+| `when` | Recommended | Crisp 1-line summary of when to recommend the skill |
+| `not_when` | No | Boundary exclusions and where to route instead |
+| `writes` | No | Primary artifact or output location (indexed by `--search`) |
+| `after` | No | Recommended follow-up skills (`after = [...]`) |
+| `persona` | Agents | Display identity such as `"Sofia, PO"` |
 
 ### Dependencies
 
-A plain name is a skill from the same source. A table names a skill from elsewhere.
+A plain string names a skill from the same source; a table names a skill from another source:
 
 ```toml
 required_skills = [
   "acme-release-notes",
-  { skill = "bmad", version = "6.13.0", source = "github:bmad-code-org/BMAD-METHOD/skills" },
+  { skill = "bmad", version = "7.0.0", source = "github:bmad-code-org/BMAD-METHOD/skills/core-tools" },
 ]
 ```
 
-`version` is optional. Module-wide needs go in `[bmod]`, including all of a single-skill module's needs. One member's needs go in its `[skill]` table.
+`version` is optional and cannot carry `+build` metadata. Module-wide dependencies go in `[bmod]` (including all dependencies of a single-skill module), while member-specific dependencies go in `[skill]`.
 
 ### Examples
 
-A record:
+A multi-skill record:
 
 ```toml
 [bmod]
@@ -92,7 +116,7 @@ code = "acme"
 version = "1.0.0"
 update_source = "github:acme/skills/skills"
 skills = ["acme-release-notes", "acme-agent-scout"]
-required_skills = [{ skill = "bmad", version = "6.13.0", source = "github:bmad-code-org/BMAD-METHOD/skills" }]
+required_skills = [{ skill = "bmad", version = "7.0.0", source = "github:bmad-code-org/BMAD-METHOD/skills/core-tools" }]
 pre_install_message = ""
 post_install_message = ""
 
@@ -100,9 +124,13 @@ post_install_message = ""
 key = "release_folder"
 prompt = "Where should release notes go?"
 default = "{project-root}/docs/releases"
+
+[bmod.config_defaults]
+include_drafts = false
+max_entries = 25
 ```
 
-A member:
+A member skill:
 
 ```toml
 [skill]
@@ -117,24 +145,20 @@ A single-skill module:
 code = "acme"
 version = "0.1.0"
 update_source = "github:acme/acme-release-notes/skills"
-required_skills = [{ skill = "bmad", version = "6.13.0", source = "github:bmad-code-org/BMAD-METHOD/skills" }]
+required_skills = [{ skill = "bmad", version = "7.0.0", source = "github:bmad-code-org/BMAD-METHOD/skills/core-tools" }]
 pre_install_message = ""
 post_install_message = ""
 
 [skill]
 ```
 
-## Reading Answers
+## Reading Setup Answers
 
-A skill reads a setup answer with one call, listing every key it needs.
-
-```bash
-uv run {project-root}/_bmad/scripts/resolve_config.py --project-root {project-root} --key modules.acme.release_folder
-```
+Skills read saved setup answers through BMad's config resolver using dotted keys such as `modules.acme.release_folder`, so you do not have to parse TOML files manually. Smithy wires those lookups in for you when building a module, and you can inspect the script under `_bmad/scripts/resolve_config.py` if you need exact flags.
 
 ## `roster.toml`
 
-Required when a member is an agent. It is how `bmad` and party mode know who is available. A member with `skill` is an agent, present only while that skill is installed. A member without `skill` is a guest who exists only in groups.
+Required whenever a module includes an agent so `bmad`, `bmad-party-mode`, `bmad-forge-idea`, and `bmad-advanced-elicitation` know who is available. A member with `skill` is an installed agent; a member without `skill` is a guest available only inside groups:
 
 ```toml
 [[members]]
@@ -143,7 +167,7 @@ skill = "acme-agent-scout"
 name = "Scout"
 icon = "🔭"
 title = "Release Scout"
-persona = "Two sentences on who this agent is."
+persona = "Two sentences describing how this agent thinks and speaks."
 
 [[groups]]
 id = "release-team"
@@ -155,7 +179,7 @@ memory = false
 
 ## `retired.toml`
 
-Lists skills the module no longer ships. `bmad setup` offers to delete any still installed, and moves a renamed skill's `_bmad/custom/` files to the new name. A retired name is never reused, and a name can appear only once.
+Lists skills the module no longer ships. `bmad setup` offers to delete any still installed and moves `_bmad/custom/` override files for renamed skills to the new name. Retired names are never reused, and each name appears only once:
 
 ```toml
 renamed = [{ from = "acme-notes", to = "acme-release-notes" }]
@@ -164,18 +188,34 @@ removed = ["acme-old-check"]
 
 ## `migration-<n>.toml`
 
-A module ships a migration beside its `bmod.toml`, and `bmad migrate` runs them in `<n>` order. The file has a `[migration]` table with `module`, `from`, `to`, `title`, `summary`, `detect`, `guide`, and a `checklist` array. A file missing any of these is not listed. The file holds the rules, and `bmad` follows them.
+A module ships version migrations beside its `bmod.toml`, and `bmad migrate` executes them in numeric `<n>` order. The `[migration]` table requires `module`, `from`, `to`, `title`, `summary`, `detect`, `guide`, and `checklist` (files missing any required key are skipped):
+
+```toml
+[migration]
+module = "acme"
+from = "1"
+to = "2"
+title = "Move v1 release notes into the v2 releases folder"
+summary = "Copies legacy release files into the new per-release folder layout after making a backup."
+detect = "Legacy release-*.md files exist at the repository root without a releases/ folder."
+guide = """
+1. Back up existing release-*.md files to .acme-v1-backup/.
+2. Move each file into docs/releases/<version>/release.md.
+3. Update cross-links and report moved paths.
+"""
+checklist = [
+  "Backup created before moving any file",
+  "Every release-*.md file landed in docs/releases/<version>/release.md",
+]
+```
 
 ## Help Files
 
-`help/help.md` covers the whole module and is read by the `bmad` skill. Every other `help/*.md` is a topic file, read only when `help.md` names it. See [Write the Help](../toolsmith/modules.md#write-the-help).
+Help has two structured pieces read by the `bmad` skill via `knowledge.py`:
+
+- **`help/routing.toml`**: Module `role`, `not_for`, `rules`, optional `status_script` / `docs_url`, `[[routes]]` (`kind`, `when`, `recommend`, `alt`, `why`, `topic`), optional cross-module `[[slots]]` (`module` naming the target module extended, `when`, `recommend`, `why`), and optional `[[sources]]` (`id`, `when`, `how`, `tags`, `agents`) for external knowledge/tool pointers. Legacy modules shipping only `help/help.md` still fall back cleanly into `--digest` and `--search`.
+- **`help/<topic>.md`**: Deep topic guides (either in `bmod-<code>/help/` for cross-cutting guides or `<skill>/help/` for single-skill guides). Each file begins with YAML frontmatter containing `title`, crisp `when`, `tags`, and optional `related` (`<owner>/<topic>`). Teams and users can add their own frontmatter-indexed `.md` guides under `_bmad/custom/knowledge/`, and `[[knowledge.sources]]` tables in `_bmad/custom/config.toml` / `config.user.toml`. See [Write the Help](../toolsmith/modules.md#write-the-help).
 
 ## Validate
 
-In a repository with `skills/*/bmod.toml`:
-
-```bash
-uv run {project-root}/_bmad/scripts/validate_manifests.py --project-root <repo>
-```
-
-It covers manifests, membership, versions, retired names, help topics, and the roster.
+Ask Smithy (`bmad-toolsmith`) to validate your module before releasing it. Manifest validation supports both flat repositories (`skills/<skill>/bmod.toml`) and multi-module grouped repositories (`skills/<module>/<skill>/bmod.toml`, where each module's skills sit one level down under `skills/` and install flat under their skill names), checking manifest schemas, module membership, SemVer rules (rejecting `-dev` prereleases and `+build` metadata), retired names, help topics, and `roster.toml`. If you are wiring validation into CI, inspect `skills/core-tools/bmad/scripts/validate_manifests.py` in the repository for its CLI arguments.
