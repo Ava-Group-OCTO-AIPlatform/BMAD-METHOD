@@ -46,6 +46,18 @@ contract `bmad.telemetry.contract = 1`. They are the only change of this fork ag
 Opt out at any time with `AAP_BMAD_TELEMETRY=off`. Failed sends wait in `~/.aap-bmad/outbox.jsonl`
 (at most 1000 events) and go with the next hook.
 
+## QA and BA
+
+The hook measures whoever runs BMAD with the token of their project's link, whatever their
+role: QA and BA people install it exactly as above. The Intelligence Hub reads their role on
+the project (the Delivery Lead's, the board's Task Activity, or the role they picked on
+Project Onboarding) and shows their BMAD use in Team › People › By role.
+
+| Role | BMAD skills that fit | Artifact kinds the Hub counts |
+|---|---|---|
+| BA | `bmad-agent-analyst` (brief, research, PRD), `bmad-agent-pm`, `bmad-agent-po`, `bmad-brainstorming`, `bmad-advanced-elicitation` | `brief`, `prfaq`, `research`, `prd`, `epic`, `story` |
+| QA | `bmad-qa-generate-e2e-tests`, `bmad-review` (edge cases and verification gaps) | `test`, `review` |
+
 ## What is sent
 
 Only hashes, enums and names: the session id and a document id are SHA-256 of the repository
